@@ -1,7 +1,7 @@
 #!/bin/bash
 # 生成多样化的 ALB 流量（10,000 条请求）
 
-ALB_DNS="quicksight-demo-alb-777801387.us-east-1.elb.amazonaws.com"
+ALB_DNS="${ALB_DNS:-your-alb-dns.us-east-1.elb.amazonaws.com}"
 TOTAL=10000
 COUNT=0
 

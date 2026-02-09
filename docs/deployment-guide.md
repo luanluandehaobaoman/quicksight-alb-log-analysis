@@ -68,11 +68,11 @@ aws athena update-work-group \
 
 ### 4.1 功能说明
 
-当 ALB 新日志文件到达 S3 时，自动解析文件名中的时间戳，复制到小时分区目录。
+当 ALB 新日志文件到达 S3 时，自动解析文件名中的时间戳，复制到 5 分钟粒度分区目录。
 
 ```
 输入: AWSLogs/.../20260209T0320Z_xxx.log.gz
-输出: hourly-raw/year=2026/month=02/day=09/hour=03/同名文件.log.gz
+输出: hourly-raw/year=2026/month=02/day=09/hour=03/minute=20/同名文件.log.gz
 ```
 
 ### 4.2 Lambda 代码
@@ -83,7 +83,8 @@ aws athena update-work-group \
 """
 ALB 日志分区路由 Lambda
 功能：从 S3 Event 获取新的 ALB 日志文件，解析文件名中的时间戳，
-     复制到按小时分区的目录结构 hourly-raw/year=YYYY/month=MM/day=DD/hour=HH/
+     复制到 5 分钟粒度分区目录
+     hourly-raw/year=YYYY/month=MM/day=DD/hour=HH/minute=MM/
 """
 import re
 import urllib.parse
@@ -91,8 +92,8 @@ import boto3
 
 s3 = boto3.client('s3')
 
-# ALB 日志文件名中的时间戳模式: 20260209T0320Z
-TIMESTAMP_PATTERN = re.compile(r'_(\d{4})(\d{2})(\d{2})T(\d{2})\d{2}Z_')
+# ALB 日志文件名中的时间戳模式: 20260209T0320Z（捕获到分钟）
+TIMESTAMP_PATTERN = re.compile(r'_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})Z_')
 
 LOG_SUFFIX = '.log.gz'
 
@@ -110,12 +111,13 @@ def lambda_handler(event, context):
             print(f"跳过：无法从文件名解析时间戳: {key}")
             continue
 
-        year, month, day, hour = match.groups()
+        year, month, day, hour, raw_min = match.groups()
+        minute = str(int(raw_min) // 5 * 5).zfill(2)
         filename = key.split('/')[-1]
 
         dest_key = (
             f"hourly-raw/year={year}/month={month}"
-            f"/day={day}/hour={hour}/{filename}"
+            f"/day={day}/hour={hour}/minute={minute}/{filename}"
         )
 
         s3.copy_object(
@@ -241,11 +243,11 @@ aws s3api put-bucket-notification-configuration \
 
 ## 5. 历史数据回填
 
-将已有的 ALB 日志文件复制到小时分区目录：
+将已有的 ALB 日志文件复制到 5 分钟粒度分区目录：
 
 ```bash
 #!/bin/bash
-# backfill.sh - 回填历史日志到小时分区
+# backfill.sh - 回填历史日志到 5 分钟粒度分区
 # 请先执行 Section 1 中的变量定义（export BUCKET=... 等）
 SRC_PREFIX="${ALB_LOG_PREFIX}"
 
@@ -255,10 +257,12 @@ aws s3 ls "s3://${BUCKET}/${SRC_PREFIX}" --recursive \
   | grep '\.log\.gz$' \
   | while read key; do
     file=$(basename "$key")
-    ts=$(echo "$file" | grep -oP '\d{8}T\d{2}')
+    ts=$(echo "$file" | grep -oP '\d{8}T\d{4}')
     if [ -z "$ts" ]; then continue; fi
     year=${ts:0:4}; month=${ts:4:2}; day=${ts:6:2}; hour=${ts:9:2}
-    dest="hourly-raw/year=${year}/month=${month}/day=${day}/hour=${hour}/${file}"
+    raw_min=${ts:11:2}
+    minute=$(printf '%02d' $(( (10#$raw_min / 5) * 5 )))
+    dest="hourly-raw/year=${year}/month=${month}/day=${day}/hour=${hour}/minute=${minute}/${file}"
     aws s3 cp "s3://${BUCKET}/${key}" "s3://${BUCKET}/${dest}" --quiet
     echo "[OK] → ${dest}"
   done
@@ -326,7 +330,7 @@ CREATE EXTERNAL TABLE alb_logs.alb_logs_raw (
   classification_reason string,
   conn_trace_id string
 )
-PARTITIONED BY (`year` string, `month` string, `day` string, `hour` string)
+PARTITIONED BY (`year` string, `month` string, `day` string, `hour` string, `minute` string)
 ROW FORMAT SERDE 'org.apache.hadoop.hive.serde2.RegexSerDe'
 WITH SERDEPROPERTIES (
   'serialization.format' = '1',
@@ -360,7 +364,7 @@ MSCK REPAIR TABLE alb_logs.alb_logs_raw;
 ```sql
 SELECT type, time, client_ip, elb_status_code, request_url
 FROM alb_logs.alb_logs_raw
-WHERE year='2026' AND month='02' AND day='09' AND hour='03'
+WHERE year='2026' AND month='02' AND day='09' AND hour='03' AND minute='20'
 LIMIT 5;
 ```
 
@@ -384,7 +388,7 @@ WITH (
   external_location = 's3://${BUCKET}/parquet/',
   format = 'PARQUET',
   parquet_compression = 'SNAPPY',
-  partitioned_by = ARRAY['year', 'month', 'day', 'hour']
+  partitioned_by = ARRAY['year', 'month', 'day', 'hour', 'minute']
 )
 AS SELECT
   type, time, elb, client_ip, client_port,
@@ -400,7 +404,7 @@ AS SELECT
   redirect_url, lambda_error_reason,
   target_port_list, target_status_code_list,
   classification, classification_reason, conn_trace_id,
-  year, month, day, hour
+  year, month, day, hour, minute
 FROM alb_logs.alb_logs_raw;
 ```
 
@@ -433,7 +437,7 @@ CREATE EXTERNAL TABLE alb_logs.alb_logs_parquet (
   classification string, classification_reason string,
   conn_trace_id string
 )
-PARTITIONED BY (`year` string, `month` string, `day` string, `hour` string)
+PARTITIONED BY (`year` string, `month` string, `day` string, `hour` string, `minute` string)
 STORED AS PARQUET
 LOCATION 's3://${BUCKET}/parquet/'
 TBLPROPERTIES ('parquet.compression' = 'SNAPPY');
@@ -455,11 +459,11 @@ SELECT COUNT(*) FROM alb_logs.alb_logs_parquet;
 
 ### 8.1 功能说明
 
-每小时由 EventBridge 触发，执行以下步骤：
-1. 检查上一小时的源分区是否有数据（无数据则跳过，零 Athena 费用）
+每 5 分钟由 EventBridge 触发，执行以下步骤：
+1. 检查上一个 5 分钟窗口的源分区是否有数据（无数据则跳过，零 Athena 费用）
 2. `ALTER TABLE ADD PARTITION` 注册源表新分区
 3. 删除目标分区的旧 Parquet 文件（幂等覆盖写入）
-4. `INSERT INTO ... SELECT ... WHERE hour=上一小时`（Athena 自动注册 Parquet 目标分区）
+4. `INSERT INTO ... SELECT ... WHERE minute=上一窗口`（Athena 自动注册 Parquet 目标分区）
 
 ### 8.2 Lambda 代码
 
@@ -468,7 +472,8 @@ SELECT COUNT(*) FROM alb_logs.alb_logs_parquet;
 ```python
 """
 增量 ETL Lambda
-每小时触发，将上一小时的原始日志分区通过 Athena INSERT INTO 转为 Parquet。
+每 5 分钟触发，将上一个 5 分钟窗口的原始日志分区通过 Athena INSERT INTO 转为 Parquet。
+先删除目标分区已有的 Parquet 文件（避免重复），再执行 INSERT INTO。
 """
 import os
 import time
@@ -484,18 +489,21 @@ def lambda_handler(event, context):
     athena = boto3.client('athena')
     s3 = boto3.client('s3')
 
-    # 计算上一小时
+    # 计算上一个 5 分钟窗口
     now = datetime.now(timezone.utc)
-    prev_hour = now - timedelta(hours=1)
-    year = prev_hour.strftime('%Y')
-    month = prev_hour.strftime('%m')
-    day = prev_hour.strftime('%d')
-    hour = prev_hour.strftime('%H')
+    prev_window = now - timedelta(minutes=5)
+    year = prev_window.strftime('%Y')
+    month = prev_window.strftime('%m')
+    day = prev_window.strftime('%d')
+    hour = prev_window.strftime('%H')
+    minute = str(int(prev_window.strftime('%M')) // 5 * 5).zfill(2)
 
-    print(f"处理分区: year={year}/month={month}/day={day}/hour={hour}")
+    print(f"处理分区: year={year}/month={month}/day={day}"
+          f"/hour={hour}/minute={minute}")
 
     # 1. 检查源分区是否有数据
-    prefix = f"hourly-raw/year={year}/month={month}/day={day}/hour={hour}/"
+    prefix = (f"hourly-raw/year={year}/month={month}"
+              f"/day={day}/hour={hour}/minute={minute}/")
     resp = s3.list_objects_v2(Bucket=BUCKET, Prefix=prefix, MaxKeys=1)
     if resp.get('KeyCount', 0) == 0:
         print("源分区无数据，跳过")
@@ -505,14 +513,15 @@ def lambda_handler(event, context):
     add_part_sql = (
         f"ALTER TABLE {DATABASE}.alb_logs_raw ADD IF NOT EXISTS "
         f"PARTITION (year='{year}', month='{month}', "
-        f"day='{day}', hour='{hour}') "
+        f"day='{day}', hour='{hour}', minute='{minute}') "
         f"LOCATION 's3://{BUCKET}/{prefix}'"
     )
     _run_athena_query(athena, add_part_sql)
     print("源表分区已注册")
 
     # 3. 清理目标分区已有的 Parquet（幂等）
-    dest_prefix = f"parquet/year={year}/month={month}/day={day}/hour={hour}/"
+    dest_prefix = (f"parquet/year={year}/month={month}"
+                   f"/day={day}/hour={hour}/minute={minute}/")
     _delete_s3_prefix(s3, BUCKET, dest_prefix)
 
     # 4. 执行 Athena INSERT INTO
@@ -534,15 +543,19 @@ def lambda_handler(event, context):
       target_port_list, target_status_code_list,
       classification, classification_reason,
       conn_trace_id,
-      year, month, day, hour
+      year, month, day, hour, minute
     FROM {DATABASE}.alb_logs_raw
     WHERE year='{year}' AND month='{month}'
       AND day='{day}' AND hour='{hour}'
+      AND minute='{minute}'
     """
 
     qid = _run_athena_query(athena, sql)
     print(f"Athena query {qid} 完成")
-    return {'statusCode': 200, 'partition': f"{year}/{month}/{day}/{hour}"}
+    return {
+        'statusCode': 200,
+        'partition': f"{year}/{month}/{day}/{hour}/{minute}",
+    }
 
 
 def _delete_s3_prefix(s3, bucket, prefix):
@@ -661,10 +674,10 @@ aws lambda create-function \
 ### 8.5 配置 EventBridge 定时触发
 
 ```bash
-# 创建每小时规则
+# 创建每 5 分钟规则
 aws events put-rule \
   --name alb-log-hourly-etl-schedule \
-  --schedule-expression "rate(1 hour)" \
+  --schedule-expression "rate(5 minutes)" \
   --state ENABLED
 
 # 授权 EventBridge 调用 Lambda
@@ -831,7 +844,7 @@ aws logs tail /aws/lambda/alb-log-partition-router --since 10m
 # 4. 检查 hourly-raw/ 下是否有新文件
 aws s3 ls s3://${BUCKET}/hourly-raw/ --recursive | tail -5
 
-# 5. 手动触发增量 ETL
+# 5. 手动触发增量 ETL（或等待 5 分钟让 EventBridge 自动触发）
 aws lambda invoke --function-name alb-log-hourly-etl --payload '{}' /tmp/result.json
 cat /tmp/result.json
 
